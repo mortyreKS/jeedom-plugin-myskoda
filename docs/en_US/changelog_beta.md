@@ -6,6 +6,16 @@
 
 The detailed history of the earlier beta versions is in the [French changelog](../fr_FR/changelog_beta.md).
 
+# 0.92 — 06/12/2026
+
+Upgrade to version 1.3.0 of the Škoda API (the plugin followed 1.1.0 until now).
+
+- **Auxiliary heating**: since API 1.2.0, Škoda rejects the start when the request contains a setting the vehicle does not declare. The plugin always sent the “heating” start mode; it now sends it only if the vehicle declares that it accepts it. The S-PIN code is required according to what Škoda states for the vehicle.
+- **Charging error**: new “Charging error” state (cable plugged in, the car reports an error, for example a phase of the charging station switched off), followed by its cause on the tile, for example “Charging error (no voltage at the charging station)”. New info command “Charging error cause”. Before, the tile showed the raw code.
+- **Charging current**: new “Set charging current” command, “Reduced” or “Maximum”, or a limit of 5, 10, 13 or 32 A, depending on what the vehicle accepts. It appears at the first reading where the vehicle announces it. The message “Škoda offers … a command that this version of the plugin does not handle yet” disappears for this command.
+- Documentation: Home Assistant now has an official Škoda integration, which reads the car every 5 minutes; as Škoda counts the quota per vehicle, Home Assistant and Jeedom on the same car share it. The quota Škoda states in its responses has risen to 50 requests per hour (read on 06/12/2026; its documentation still says 20); the plugin already followed the stated figure.
+- Tested on the box: the requests built for each case (heating with or without start mode, with or without S-PIN, current in amperes or reduced/maximum, rejected values), the simulated charging error on the demo tile, and a real reading of a petrol vehicle. **Not yet tested on a real vehicle**: starting the auxiliary heating, setting the charging current and a real charging error.
+
 # 0.91 — 18/11/2026
 
 - **Easier price entry for a public charger** (tester request): in the Charging (or Refuelling) tab, the place of each session can be clicked; it opens the “Places” tab on that place, its row outlined, with the cursor in the “Price per kWh here” box. No need to look for it among more recent places. The price still belongs to the place: it applies to every charging session done there.

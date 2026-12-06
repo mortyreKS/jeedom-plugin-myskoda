@@ -44,7 +44,7 @@ class myskoda extends eqLogic {
     return trim((string) utils::decrypt(config::byKey('apikey', __CLASS__)));
   }
 
-  // Intervalle de lecture par défaut et minimal, en minutes (quota de l'API : 20 requêtes par heure et par véhicule)
+  // Intervalle de lecture par défaut et minimal, en minutes (quota de l'API par heure et par véhicule : 20 dans sa documentation, 50 annoncées par ses réponses le 2026-12-06)
   const DEFAULT_INTERVAL = 10;
   const MIN_INTERVAL = 3;
   // Intervalle par défaut quand le véhicule roule ou charge, en minutes, et durée pendant laquelle ce rythme est gardé après l'arrêt, en secondes
@@ -75,6 +75,7 @@ class myskoda extends eqLogic {
     'range' => array('Autonomie électrique', 'numeric', 'km', 1, 1),
     'charging' => array('En charge', 'binary', '', 1, 1),
     'charging_state' => array('État de la charge', 'string', '', 0, 1),
+    'charging_error_reason' => array('Cause de l\'erreur de charge', 'string', '', 0, 1),
     'charge_power' => array('Puissance de charge', 'numeric', 'kW', 1, 1),
     'charge_rate' => array('Vitesse de charge', 'numeric', 'km/h', 0, 1),
     'charge_time_left' => array('Temps de charge restant', 'numeric', 'min', 0, 1),
@@ -140,6 +141,8 @@ class myskoda extends eqLogic {
     'stopCharging' => array('charge_stop' => array('Arrêter la charge', 'other', '')),
     'setChargingLimit' => array('charge_limit_set' => array('Régler la limite de charge', 'slider', 'charge_limit')),
     'setChargeMode' => array('charge_mode_set' => array('Choisir le mode de charge', 'select', 'charge_mode')),
+    // API 1.3.0 : info liée selon le véhicule, réglage Réduit ou Maximum, ou limite en ampères ; choisie dans syncActions
+    'setChargingCurrent' => array('charge_current_set' => array('Régler le courant de charge', 'select', '')),
     'startAirConditioning' => array(
       'climate_start' => array('Démarrer la climatisation', 'other', ''),
       'climate_start_temp' => array('Démarrer la climatisation à', 'slider', 'target_temperature'),
@@ -362,6 +365,12 @@ class myskoda extends eqLogic {
     // que le câble était branché (constaté chez un testeur le 2026-10-14). L'état est alors vidé : inconnu.
     if ($chargingState === null && is_array(self::dig($_vehicle, 'charging.status'))) {
       $v['charging_state'] = '';
+    }
+    // API 1.2.0 : état CHARGING_ERROR (câble branché, la voiture signale une erreur de charge, par exemple une phase de la
+    // borne coupée) et sa cause, donnée seulement avec cet état. Hors erreur, la cause est vidée.
+    if ($chargingState !== null || is_array(self::dig($_vehicle, 'charging.status'))) {
+      $reason = self::dig($_vehicle, 'charging.status.chargingErrorReason');
+      $v['charging_error_reason'] = ($chargingState == 'CHARGING_ERROR' && is_string($reason)) ? $reason : '';
     }
     // L'état est omis par l'API quand il est indéterminé : dans ce cas « En charge » n'est pas modifiée
     if ($chargingState !== null) {
@@ -935,7 +944,7 @@ class myskoda extends eqLogic {
     'status' => array('locked', 'doors_closed', 'windows_closed', 'lights_on', 'trunk_closed', 'bonnet_closed', 'sunroof_closed'),
     'odometer' => array('mileage'),
     'fuelStatus' => array('fuel_level', 'fuel_range', 'total_range', 'adblue_range'),
-    'charging' => array('battery_level', 'range', 'charging', 'charging_state', 'charge_power', 'charge_rate', 'charge_time_left', 'fully_charged_at',
+    'charging' => array('battery_level', 'range', 'charging', 'charging_state', 'charging_error_reason', 'charge_power', 'charge_rate', 'charge_time_left', 'fully_charged_at',
       'charge_type', 'plug_connected', 'plug_locked', 'charge_limit', 'charge_mode', 'battery_care', 'max_charge_current', 'max_charge_current_ampere', 'in_saved_location'),
     'airConditioning' => array('climate_on', 'climate_state', 'target_temperature', 'climate_ready_at', 'climate_without_power', 'window_heating_front', 'window_heating_rear'),
     'auxiliaryHeating' => array('aux_heating_state', 'aux_heating_on'),
@@ -1144,11 +1153,28 @@ class myskoda extends eqLogic {
   // Crée les commandes action des opérations annoncées par le véhicule ; ne supprime rien
   private function syncActions($_vehicle) {
     $supported = array();
+    // API 1.2.0 et 1.3.0 : par opération, les champs de la demande que ce véhicule accepte (vehicleDependentParameters)
+    // et l'exigence du S-PIN (requiresSpin). Gardés pour composer les demandes : un champ envoyé à un véhicule qui ne
+    // le liste pas est refusé par Škoda (422 operation-not-supported).
+    $details = array();
     foreach ($_vehicle['operations'] as $operation) {
       if (isset($operation['name'])) {
         $supported[] = $operation['name'];
+        $parameters = array();
+        if (isset($operation['vehicleDependentParameters']) && is_array($operation['vehicleDependentParameters'])) {
+          foreach ($operation['vehicleDependentParameters'] as $parameter) {
+            if (is_array($parameter) && isset($parameter['name']) && is_string($parameter['name'])) {
+              $parameters[] = $parameter['name'];
+            }
+          }
+        }
+        $details[$operation['name']] = array(
+          'parameters' => $parameters,
+          'requiresSpin' => isset($operation['requiresSpin']) ? (bool) $operation['requiresSpin'] : null,
+        );
       }
     }
+    $this->setCache('operationDetails', $details);
     // L'API de Škoda est jeune et peut s'enrichir (verrouillage, réveil du véhicule…). Une opération annoncée par le
     // véhicule que cette version du plugin ne connaît pas est signalée une fois, pour qu'elle puisse être ajoutée.
     $unknown = array_values(array_diff($supported, array_keys(self::$_actions), self::$_ignoredOperations, self::$_experimentalOperations));
@@ -1168,6 +1194,20 @@ class myskoda extends eqLogic {
       }
       foreach ($commands as $logicalId => $definition) {
         list($name, $subType, $infoLogicalId) = $definition;
+        $currentField = null;
+        if ($logicalId == 'charge_current_set') {
+          // Le véhicule nomme le seul champ qu'il accepte ; tant qu'il n'a pas pu le dire (réglages de charge non lus),
+          // la commande attend la lecture suivante
+          foreach (self::$_chargingCurrentChoices as $field => $choice) {
+            if (in_array($field, $details[$operation]['parameters'])) {
+              $currentField = $field;
+            }
+          }
+          if ($currentField === null) {
+            continue;
+          }
+          $infoLogicalId = self::$_chargingCurrentChoices[$currentField][0];
+        }
         $cmd = $this->getCmd('action', $logicalId);
         $changed = false;
         if (!is_object($cmd)) {
@@ -1196,6 +1236,17 @@ class myskoda extends eqLogic {
         if (is_object($info) && $cmd->getValue() != $info->getId()) {
           $cmd->setValue($info->getId());
           $changed = true;
+        }
+        if ($currentField !== null) {
+          $items = array();
+          foreach (self::$_chargingCurrentChoices[$currentField][1] as $value) {
+            $items[] = $value . '|' . (isset(self::$_chargingCurrentLabels[$value]) ? __(self::$_chargingCurrentLabels[$value], __FILE__) : $value . ' A');
+          }
+          if ($cmd->getConfiguration('listValue') != implode(';', $items) || $cmd->getConfiguration('currentField') != $currentField) {
+            $cmd->setConfiguration('listValue', implode(';', $items));
+            $cmd->setConfiguration('currentField', $currentField);
+            $changed = true;
+          }
         }
         if ($logicalId == 'charge_mode_set') {
           $listValue = self::buildChargeModeList(self::dig($_vehicle, 'charging.settings.availableChargeModes'));
@@ -1681,15 +1732,48 @@ class myskoda extends eqLogic {
   // Le chauffage auxiliaire est la seule commande pour laquelle Škoda exige le code S-PIN. Ce code est propre au
   // véhicule et à son utilisateur principal (il se redéfinit dans la voiture, avec ses deux clés) : il se saisit donc
   // sur l'équipement. Un code saisi autrefois dans la configuration générale du plugin sert encore à défaut.
+  // API 1.2.0 : le mode de départ (startMode) n'est envoyé que si le véhicule le liste parmi les champs qu'il accepte ;
+  // sinon Škoda refuse la demande (422). Le S-PIN suit requiresSpin (API 1.3.0) ; la spécification le marque
+  // obligatoire pour cette opération, il est donc demandé aussi quand le véhicule ne l'a pas encore dit.
   public function startAuxiliaryHeating() {
+    $body = $this->auxiliaryHeatingBody();
+    // Un tableau vide s'écrirait [] en JSON : un objet vide {} est envoyé à la place
+    $this->sendCommand('POST', 'auxiliary-heating/start', (count($body) > 0) ? $body : new stdClass());
+  }
+
+  // Corps de la demande de départ du chauffage auxiliaire, selon ce que le véhicule a déclaré à la dernière lecture
+  public function auxiliaryHeatingBody() {
+    $details = $this->getCache('operationDetails', array());
+    $operation = (is_array($details) && isset($details['startAuxiliaryHeating'])) ? $details['startAuxiliaryHeating'] : array('parameters' => array(), 'requiresSpin' => null);
     $spin = trim((string) utils::decrypt($this->getConfiguration('spin')));
     if ($spin == '') {
       $spin = trim((string) utils::decrypt(config::byKey('spin', __CLASS__)));
     }
-    if ($spin == '') {
-      throw new Exception(__('Le chauffage auxiliaire demande le code S-PIN du véhicule : le saisir sur la page de l\'équipement', __FILE__));
+    $body = array();
+    if ($operation['requiresSpin'] !== false) {
+      if ($spin == '') {
+        throw new Exception(__('Le chauffage auxiliaire demande le code S-PIN du véhicule : le saisir sur la page de l\'équipement', __FILE__));
+      }
+      $body['spin'] = $spin;
     }
-    $this->sendCommand('POST', 'auxiliary-heating/start', array('spin' => $spin, 'startMode' => 'HEATING'));
+    if (in_array('startMode', $operation['parameters'])) {
+      $body['startMode'] = 'HEATING';
+    }
+    return $body;
+  }
+
+  // Courant de charge (API 1.3.0) : un seul champ, celui que le véhicule accepte, avec l'une des valeurs permises
+  public function setChargingCurrent($_cmd, $_value) {
+    $this->sendCommand('PUT', 'charging/current', self::chargingCurrentBody($_cmd, $_value));
+  }
+
+  public static function chargingCurrentBody($_cmd, $_value) {
+    $field = (string) $_cmd->getConfiguration('currentField');
+    $value = trim((string) $_value);
+    if (!isset(self::$_chargingCurrentChoices[$field]) || !in_array($value, self::$_chargingCurrentChoices[$field][1], true)) {
+      throw new Exception(__('Valeur de courant de charge non acceptée par ce véhicule', __FILE__) . ' : ' . $value);
+    }
+    return array($field => ($field == 'maxChargingCurrentAmpere') ? (int) $value : $value);
   }
 
   // Envoie une commande au véhicule puis avance la prochaine lecture pour en voir l'effet
@@ -2849,7 +2933,40 @@ class myskoda extends eqLogic {
     'CONSERVING' => 'Maintien de la charge',
     'DISCHARGING' => 'Décharge',
     'CHARGING_INTERRUPTED' => 'Charge interrompue',
+    'CHARGING_ERROR' => 'Erreur de charge',
   );
+
+  // Causes d'une erreur de charge (API 1.2.0) dont le sens se lit sans ambiguïté dans leur nom ; les autres sont
+  // affichées telles que Škoda les nomme plutôt que traduites au hasard
+  private static $_chargingErrorLabels = array(
+    'NO_GRID_VOLTAGE' => 'pas de tension sur la borne',
+    'ERROR_LOCK' => 'défaut de verrouillage du câble',
+    'ERROR_CHARGING_SYSTEM' => 'défaut du système de charge',
+    'CHARGING_INTERRUPT_BY_USER' => 'charge interrompue par l\'utilisateur',
+    'EMERGENCY_CHARGING' => 'charge de secours',
+    'PLUG_RELEASABLE' => 'câble déverrouillable',
+    'INITIALIZATION_CHARGING_COMMUNICATION' => 'communication avec la borne en cours',
+  );
+
+  // Valeurs de la commande « Régler le courant de charge » selon le champ que le véhicule accepte (API 1.3.0)
+  // (champ de la demande : info liée, valeurs permises)
+  private static $_chargingCurrentChoices = array(
+    'chargingCurrent' => array('max_charge_current', array('REDUCED', 'MAXIMUM')),
+    'maxChargingCurrentAmpere' => array('max_charge_current_ampere', array('5', '10', '13', '32')),
+  );
+  private static $_chargingCurrentLabels = array(
+    'REDUCED' => 'Réduit',
+    'MAXIMUM' => 'Maximum',
+  );
+
+  // Libellé affiché d'un état de charge, suivi de la cause s'il s'agit d'une erreur de charge
+  private static function chargingStateLabel($_state, $_reason = null) {
+    $label = isset(self::$_chargingStateLabels[$_state]) ? __(self::$_chargingStateLabels[$_state], __FILE__) : htmlspecialchars($_state);
+    if ($_state == 'CHARGING_ERROR' && is_string($_reason) && $_reason !== '') {
+      $label .= ' (' . (isset(self::$_chargingErrorLabels[$_reason]) ? __(self::$_chargingErrorLabels[$_reason], __FILE__) : htmlspecialchars($_reason)) . ')';
+    }
+    return $label;
+  }
 
   private static $_climateStateLabels = array(
     'OFF' => 'Arrêtée',
@@ -3183,7 +3300,7 @@ class myskoda extends eqLogic {
       // État vide (la tuile ne reçoit pas les valeurs vides) : Škoda ne l'a pas nommé ; l'état du câble, donné à part, dit
       // alors s'il est branché
       if ($state !== null && $state !== '' && !$charging) {
-        $details[] = isset(self::$_chargingStateLabels[$state]) ? __(self::$_chargingStateLabels[$state], __FILE__) : htmlspecialchars($state);
+        $details[] = self::chargingStateLabel($state, $get('charging_error_reason'));
       } elseif ($state === null && !$charging && $get('plug_connected') == 1) {
         $details[] = __('Câble branché', __FILE__);
       }
@@ -3442,7 +3559,7 @@ class myskoda extends eqLogic {
     // État vide (la tuile ne reçoit pas les valeurs vides) : Škoda ne l'a pas nommé ; l'état du câble, donné à part, dit
     // alors s'il est branché
     if ($state !== null && $state !== '') {
-      $charge .= self::tileRow(__('État', __FILE__), isset(self::$_chargingStateLabels[$state]) ? __(self::$_chargingStateLabels[$state], __FILE__) : htmlspecialchars($state));
+      $charge .= self::tileRow(__('État', __FILE__), self::chargingStateLabel($state, $get('charging_error_reason')));
     } elseif ($state === null && $get('plug_connected') == 1) {
       $charge .= self::tileRow(__('État', __FILE__), __('Câble branché', __FILE__));
     }
@@ -3597,6 +3714,12 @@ class myskodaCmd extends cmd {
           throw new Exception(__('Aucune valeur n\'a été donnée à cette commande', __FILE__));
         }
         $eqLogic->sendCommand('PUT', 'charging/mode', array('chargeMode' => $_options['select']));
+        break;
+      case 'charge_current_set':
+        if (!isset($_options['select']) || trim((string) $_options['select']) == '') {
+          throw new Exception(__('Aucune valeur n\'a été donnée à cette commande', __FILE__));
+        }
+        $eqLogic->setChargingCurrent($this, $_options['select']);
         break;
       case 'climate_start':
         $eqLogic->sendCommand('POST', 'air-conditioning/start', $eqLogic->climateStartBody());
